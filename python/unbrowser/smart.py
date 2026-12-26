@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import ssl
 import time
 from typing import Any
 from urllib.parse import quote_plus, urlparse
@@ -218,20 +219,54 @@ def _brave_html_extract(client: Client, query: str, count: int = 10) -> list[dic
     return out
 
 
-def _brave_api_extract(query: str, count: int = 10) -> list[dict] | None:
+def _resolve_urlopen_ssl_context(ca_bundle: str | None = None) -> ssl.SSLContext | None:
+    cafile = ca_bundle
+    capath: str | None = None
+    if not cafile:
+        for var in ("UNBROWSER_CA_BUNDLE", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+            val = os.environ.get(var)
+            if val and val.strip():
+                cafile = val
+                if var == "SSL_CERT_FILE":
+                    env_dir = os.environ.get("SSL_CERT_DIR")
+                    if env_dir and env_dir.strip():
+                        capath = env_dir
+                break
+        if not cafile:
+            env_dir = os.environ.get("SSL_CERT_DIR")
+            if env_dir and env_dir.strip():
+                capath = env_dir
+    if not cafile and not capath:
+        return None
+    try:
+        return ssl.create_default_context(cafile=cafile, capath=capath)
+    except ssl.SSLError:
+        if cafile:
+            # Support single DER-encoded CA certs (.der / .cer) matching the Rust binary.
+            with open(cafile, "rb") as fh:
+                raw = fh.read()
+            ctx = ssl.create_default_context(capath=capath, cadata=raw)
+            return ctx
+        raise
+
+
+def _brave_api_extract(
+    query: str, count: int = 10, ca_bundle: str | None = None
+) -> list[dict] | None:
     key = os.environ.get("BRAVE_API_KEY") or os.environ.get("BRAVE_SEARCH_API_KEY")
     if not key:
         return None
     import time
     from urllib.error import HTTPError
 
+    ssl_ctx = _resolve_urlopen_ssl_context(ca_bundle)
     for attempt in range(3):
         try:
             req = Request(
                 f"{BRAVE_API_ENDPOINT}?q={quote_plus(query)}&count={count}",
                 headers={"Accept": "application/json", "X-Subscription-Token": key},
             )
-            with urlopen(req, timeout=10) as resp:
+            with urlopen(req, timeout=10, context=ssl_ctx) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             results = data.get("web", {}).get("results", []) or data.get("results", [])
             out = []
@@ -648,7 +683,7 @@ class SmartClient(Client):
         eng = (engine or "brave").lower()
         if eng == "brave":
             # Prefer API if available (no browser round-trip for search page)
-            api = _brave_api_extract(query, count=count)
+            api = _brave_api_extract(query, count=count, ca_bundle=self._ca_bundle)
             if api is not None and api:
                 return api
             return _brave_html_extract(self, query, count=count)
@@ -852,5 +887,6 @@ class SmartClient(Client):
 # ergonomic module-level helper
 def run(task: str, **kw) -> Any:
     """One-shot infer: URL -> navigate+auto discover, else -> brave search."""
-    with SmartClient() as ub:
+    client_kw = {k: kw.pop(k) for k in ("binary", "shim_mode", "ca_bundle") if k in kw}
+    with SmartClient(**client_kw) as ub:
         return ub.run(task, **kw)

@@ -25,6 +25,7 @@ mod network_store;
 mod policy;
 mod prefit;
 mod profile;
+mod tls;
 use profile::Profile;
 
 const DOM_JS: &str = include_str!("js/dom.js");
@@ -549,7 +550,17 @@ fn validate_discover_url(raw: Option<&str>) -> Result<()> {
 }
 
 impl Session {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(profile: &Profile, policy_block: bool, shim_mode: ShimMode) -> Result<Self> {
+        Self::new_with_ca_bundle(profile, policy_block, shim_mode, None)
+    }
+
+    fn new_with_ca_bundle(
+        profile: &Profile,
+        policy_block: bool,
+        shim_mode: ShimMode,
+        ca_bundle: Option<&Path>,
+    ) -> Result<Self> {
         let js_rt = rquickjs::Runtime::new().context("rquickjs Runtime::new")?;
         let js_ctx = rquickjs::Context::full(&js_rt).context("rquickjs Context::full")?;
         // Allocated up here so the __host_raw_body() host function below can
@@ -574,8 +585,10 @@ impl Session {
             now >= deadline
         })));
         let jar = Arc::new(CookieJar::default());
+        let cert_store = tls::build_cert_store(ca_bundle)?;
         let http = wreq::Client::builder()
             .emulation(profile.emulation)
+            .cert_store(cert_store)
             .cookie_provider(jar.clone())
             // .emulation(...) appears to clobber the default redirect policy.
             // Explicit follow-up-to-10 matches Chrome's behavior on http://github.com,
@@ -5338,12 +5351,10 @@ fn derive_tool_likelihoods(
     let table_ratio = tables
         .get("ratio")
         .and_then(|v| v.as_f64())
-        .unwrap_or_else(|| {
-            if table_total > 0 {
-                table_filled as f64 / table_total as f64
-            } else {
-                0.0
-            }
+        .unwrap_or(if table_total > 0 {
+            table_filled as f64 / table_total as f64
+        } else {
+            0.0
         });
     let td = density.get("td").unwrap_or(&Value::Null);
     let td_total = td.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -5705,8 +5716,16 @@ fn validate_and_emit_outcome(
     Ok(())
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    tls::sanitize_blank_ssl_env_vars();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build tokio runtime")?
+        .block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().skip(1).any(|a| a == "--version" || a == "-V") {
         println!("unbrowser {}", env!("CARGO_PKG_VERSION"));
@@ -5796,7 +5815,8 @@ fn command_index(args: &[String], command: &str) -> Option<usize> {
         if arg == command {
             return Some(i);
         }
-        if arg == "--profile" || arg == "--shims" || arg == "--mcp-profile" {
+        if arg == "--profile" || arg == "--shims" || arg == "--mcp-profile" || arg == "--ca-bundle"
+        {
             i += 2;
         } else {
             // Covers bare flags, `--flag=value` forms, and everything else:
@@ -5812,9 +5832,9 @@ fn print_usage() {
         r#"unbrowser {}
 
 Usage:
-  unbrowser [--profile <name>] [--policy=blocklist] [--shims stable|enhanced] [--mcp] [--mcp-profile minimal|full]
-  unbrowser navigate <url> [--exec-scripts] [--json] [--events] [--shims stable|enhanced]
-  unbrowser session start [--id <id>] [--profile <name>] [--policy=blocklist] [--shims stable|enhanced]
+  unbrowser [--profile <name>] [--policy=blocklist] [--shims stable|enhanced] [--ca-bundle <path>] [--mcp] [--mcp-profile minimal|full]
+  unbrowser navigate <url> [--exec-scripts] [--json] [--events] [--shims stable|enhanced] [--ca-bundle <path>]
+  unbrowser session start [--id <id>] [--profile <name>] [--policy=blocklist] [--shims stable|enhanced] [--ca-bundle <path>]
   unbrowser session exec [--pretty] <id|socket> <method> [params-json | shorthand args]
   unbrowser exec [--pretty] <id|socket> <method> [params-json | shorthand args]
   unbrowser session stop <id|socket>
@@ -5836,15 +5856,18 @@ Use session mode for shell-friendly persistent state across commands.
 fn print_navigate_usage() {
     println!(
         r#"Usage:
-  unbrowser navigate <url> [--exec-scripts] [--json] [--events] [--shims stable|enhanced]
+  unbrowser navigate <url> [--exec-scripts] [--json] [--events] [--shims stable|enhanced] [--ca-bundle <path>]
 
 Fetch one URL, print the navigate result as JSON, then exit.
 
 Options:
-  --exec-scripts   Run page scripts before returning
-  --json           Accepted for compatibility; JSON is always emitted
-  --events         Keep NDJSON observability events on stderr
-  --shims MODE     Runtime shim mode for A/B tests: stable (default) or enhanced
+  --exec-scripts      Run page scripts before returning
+  --json              Accepted for compatibility; JSON is always emitted
+  --events            Keep NDJSON observability events on stderr
+  --shims MODE        Runtime shim mode for A/B tests: stable (default) or enhanced
+  --ca-bundle PATH    Custom CA certificate bundle (PEM or DER); overrides system roots
+                      (also honors UNBROWSER_CA_BUNDLE, SSL_CERT_FILE, REQUESTS_CA_BUNDLE,
+                       CURL_CA_BUNDLE, and SSL_CERT_DIR)
 "#
     );
 }
@@ -5861,7 +5884,7 @@ fn print_policy_check_usage() {
 fn print_session_usage() {
     println!(
         r#"Usage:
-  unbrowser session start [--id <id>] [--profile <name>] [--policy=blocklist] [--shims stable|enhanced]
+  unbrowser session start [--id <id>] [--profile <name>] [--policy=blocklist] [--shims stable|enhanced] [--ca-bundle <path>]
   unbrowser session exec [--pretty] <id|socket> <method> [params-json | shorthand args]
   unbrowser exec [--pretty] <id|socket> <method> [params-json | shorthand args]
   unbrowser session stop <id|socket>
@@ -5934,8 +5957,10 @@ async fn navigate_cmd(args: &[String], command_i: usize) -> Result<()> {
     let profile = Profile::load(&profile_name)?;
     let policy_block = parse_policy_arg(args);
     let shim_mode = parse_shim_mode_arg(args)?;
+    let ca_bundle = parse_ca_bundle_arg(args)?;
     let previous_events = EVENTS_ENABLED.swap(cli.events, Ordering::Relaxed);
-    let mut session = Session::new(&profile, policy_block, shim_mode)?;
+    let mut session =
+        Session::new_with_ca_bundle(&profile, policy_block, shim_mode, ca_bundle.as_deref())?;
     let result = session
         .navigate_opts(&cli.url, cli.exec_scripts, cli.include_ascii)
         .await;
@@ -5969,8 +5994,13 @@ fn parse_navigate_cli_args(args: &[String], command_i: usize) -> Result<Navigate
             i += 2;
             continue;
         }
+        if arg == "--ca-bundle" {
+            i += 2;
+            continue;
+        }
         if arg.starts_with("--profile=")
             || arg.starts_with("--shims=")
+            || arg.starts_with("--ca-bundle=")
             || arg == "--policy=blocklist"
             || arg == "--policy=on"
         {
@@ -6078,9 +6108,10 @@ fn parse_session_start_id(args: &[String], session_i: usize) -> Result<String> {
                 id = Some(a.trim_start_matches("--id=").to_string());
                 i += 1;
             }
-            "--profile" | "--shims" => i += 2,
+            "--profile" | "--shims" | "--ca-bundle" => i += 2,
             a if a.starts_with("--profile=")
                 || a.starts_with("--shims=")
+                || a.starts_with("--ca-bundle=")
                 || a == "--policy=blocklist"
                 || a == "--policy=on" =>
             {
@@ -6109,6 +6140,8 @@ fn session_start_cmd(args: &[String], session_i: usize) -> Result<()> {
     let profile_name = parse_profile_arg(args);
     let shim_mode = parse_shim_mode_arg(args)?;
     let policy_block = parse_policy_arg(args);
+    let ca_bundle = parse_ca_bundle_arg(args)?;
+    tls::build_cert_store(ca_bundle.as_deref())?;
     let exe = std::env::current_exe().context("resolve current executable")?;
     let mut cmd = Command::new(exe);
     cmd.arg("--session-daemon")
@@ -6122,6 +6155,9 @@ fn session_start_cmd(args: &[String], session_i: usize) -> Result<()> {
         .stderr(Stdio::null());
     if policy_block {
         cmd.arg("--policy=blocklist");
+    }
+    if let Some(ref bundle) = ca_bundle {
+        cmd.arg("--ca-bundle").arg(bundle);
     }
     let mut child = cmd.spawn().context("spawn session daemon")?;
 
@@ -6500,6 +6536,29 @@ fn parse_shim_mode_arg(args: &[String]) -> Result<ShimMode> {
     }
 }
 
+// `--ca-bundle <path>` or `--ca-bundle=<path>`. Env var fallbacks
+// (`UNBROWSER_CA_BUNDLE`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`,
+// `SSL_CERT_DIR`) are resolved in `tls::resolve_ca_source`.
+fn parse_ca_bundle_arg(args: &[String]) -> Result<Option<PathBuf>> {
+    for (i, a) in args.iter().enumerate() {
+        if a == "--ca-bundle" {
+            let next = args
+                .get(i + 1)
+                .ok_or_else(|| anyhow!("--ca-bundle requires a file path"))?;
+            if next.trim().is_empty() {
+                anyhow::bail!("--ca-bundle requires a non-empty file path");
+            }
+            return Ok(Some(PathBuf::from(next)));
+        } else if let Some(rest) = a.strip_prefix("--ca-bundle=") {
+            if rest.trim().is_empty() {
+                anyhow::bail!("--ca-bundle requires a non-empty file path");
+            }
+            return Ok(Some(PathBuf::from(rest)));
+        }
+    }
+    Ok(None)
+}
+
 // Per-RPC wall-clock budget for JS eval. Default 30s — fits the watchdog
 // design rationale (script phase tightens to 5s, settle gets the remainder).
 // Sites with legitimately slow SSR/hydration can set UNBROWSER_TIMEOUT_MS
@@ -6528,8 +6587,10 @@ async fn rpc_main(profile: Profile) -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let policy_block = parse_policy_arg(&args);
     let shim_mode = parse_shim_mode_arg(&args)?;
+    let ca_bundle = parse_ca_bundle_arg(&args)?;
     let profile_name = profile.name.clone();
-    let mut session = Session::new(&profile, policy_block, shim_mode)?;
+    let mut session =
+        Session::new_with_ca_bundle(&profile, policy_block, shim_mode, ca_bundle.as_deref())?;
     let stdin = tokio::io::stdin();
     let mut reader = BufReader::new(stdin).lines();
     let stdout = std::io::stdout();
@@ -7753,7 +7814,9 @@ async fn session_daemon_cmd(args: &[String], daemon_i: usize) -> Result<()> {
     let profile = Profile::load(&profile_name)?;
     let policy_block = parse_policy_arg(args);
     let shim_mode = parse_shim_mode_arg(args)?;
-    let mut session = Session::new(&profile, policy_block, shim_mode)?;
+    let ca_bundle = parse_ca_bundle_arg(args)?;
+    let mut session =
+        Session::new_with_ca_bundle(&profile, policy_block, shim_mode, ca_bundle.as_deref())?;
     let listener = UnixListener::bind(&socket)
         .with_context(|| format!("bind session socket {}", socket.display()))?;
     let dispatch_budget_ms = read_dispatch_budget_ms();
@@ -7773,8 +7836,10 @@ async fn mcp_main(profile: Profile) -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let policy_block = parse_policy_arg(&args);
     let shim_mode = parse_shim_mode_arg(&args)?;
+    let ca_bundle = parse_ca_bundle_arg(&args)?;
     let mcp_profile = parse_mcp_profile_arg(&args)?;
-    let mut session = Session::new(&profile, policy_block, shim_mode)?;
+    let mut session =
+        Session::new_with_ca_bundle(&profile, policy_block, shim_mode, ca_bundle.as_deref())?;
     let stdin = tokio::io::stdin();
     let mut reader = BufReader::new(stdin).lines();
     let stdout = std::io::stdout();
@@ -7875,11 +7940,12 @@ async fn mcp_main(profile: Profile) -> Result<()> {
 #[cfg(test)]
 mod cli_tests {
     use super::{
-        ShimMode, apply_status_to_blockmap, command_index, eval_code_param,
-        parse_navigate_cli_args, parse_session_exec_params, parse_shim_mode_arg,
-        session_dispatch_error_code, validate_session_id,
+        ShimMode, apply_status_to_blockmap, command_index, eval_code_param, parse_ca_bundle_arg,
+        parse_navigate_cli_args, parse_session_exec_params, parse_session_start_id,
+        parse_shim_mode_arg, session_dispatch_error_code, validate_session_id,
     };
     use serde_json::json;
+    use std::path::PathBuf;
 
     fn args(parts: &[&str]) -> Vec<String> {
         std::iter::once("unbrowser".to_string())
@@ -7913,6 +7979,61 @@ mod cli_tests {
         let args = args(&["navigate", "https://example.com", "https://example.org"]);
         let command_i = command_index(&args, "navigate").expect("navigate command");
         assert!(parse_navigate_cli_args(&args, command_i).is_err());
+    }
+
+    #[test]
+    fn ca_bundle_flag_parsed_across_commands() {
+        let nav_args = args(&[
+            "--ca-bundle",
+            "/etc/ssl/proxy-ca.pem",
+            "navigate",
+            "https://example.com",
+            "--json",
+        ]);
+        let nav_i = command_index(&nav_args, "navigate").expect("navigate command");
+        let parsed = parse_navigate_cli_args(&nav_args, nav_i).expect("parsed navigate args");
+        assert_eq!(parsed.url, "https://example.com");
+        assert_eq!(
+            parse_ca_bundle_arg(&nav_args).unwrap(),
+            Some(PathBuf::from("/etc/ssl/proxy-ca.pem"))
+        );
+
+        let nav_eq = args(&[
+            "navigate",
+            "https://example.com",
+            "--ca-bundle=/tmp/custom.pem",
+        ]);
+        let nav_eq_i = command_index(&nav_eq, "navigate").expect("navigate command");
+        assert_eq!(
+            parse_navigate_cli_args(&nav_eq, nav_eq_i).unwrap().url,
+            "https://example.com"
+        );
+        assert_eq!(
+            parse_ca_bundle_arg(&nav_eq).unwrap(),
+            Some(PathBuf::from("/tmp/custom.pem"))
+        );
+
+        let sess_args = args(&[
+            "session",
+            "start",
+            "--id",
+            "tls_test",
+            "--ca-bundle",
+            "/tmp/proxy.pem",
+        ]);
+        let sess_i = command_index(&sess_args, "session").expect("session command");
+        assert_eq!(
+            parse_session_start_id(&sess_args, sess_i).unwrap(),
+            "tls_test"
+        );
+        assert_eq!(
+            parse_ca_bundle_arg(&sess_args).unwrap(),
+            Some(PathBuf::from("/tmp/proxy.pem"))
+        );
+
+        assert!(parse_ca_bundle_arg(&args(&["--ca-bundle"])).is_err());
+        assert!(parse_ca_bundle_arg(&args(&["--ca-bundle="])).is_err());
+        assert!(parse_ca_bundle_arg(&args(&["--ca-bundle", "  "])).is_err());
     }
 
     #[test]

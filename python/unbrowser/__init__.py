@@ -26,11 +26,13 @@ and `help(topic)` (grouped catalog). Runs as an MCP server via the
 from __future__ import annotations
 
 import atexit
+from collections import deque
 import json
 import os
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus, urljoin, urlparse
@@ -42,6 +44,17 @@ __all__ = ["Client", "UnbrowserError", "find_binary", "navigate", "__version__"]
 
 class UnbrowserError(Exception):
     """Raised when the binary returns a JSON-RPC error or can't be spawned."""
+
+
+def _validate_ca_bundle(ca_bundle: str | os.PathLike[str] | None) -> str | None:
+    if ca_bundle is None:
+        return None
+    path = os.fspath(ca_bundle)
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("ca_bundle must be a non-empty file path")
+    if not os.path.isfile(path):
+        raise UnbrowserError(f"ca_bundle does not exist or is not a file: {path!r}")
+    return path
 
 
 def _validate_shim_mode(shim_mode: str | None) -> str | None:
@@ -139,18 +152,27 @@ class Client:
     persists across calls until close().
     """
 
-    def __init__(self, binary: str | None = None, shim_mode: str | None = None):
-        binary_path = binary or find_binary()
+    def __init__(
+        self,
+        binary: str | None = None,
+        shim_mode: str | None = None,
+        ca_bundle: str | os.PathLike[str] | None = None,
+    ):
         shim_mode = _validate_shim_mode(shim_mode)
+        ca_bundle_path = _validate_ca_bundle(ca_bundle)
+        binary_path = binary or find_binary()
+        self._ca_bundle = ca_bundle_path
         argv = [binary_path]
         if shim_mode is not None:
             argv.extend(["--shims", shim_mode])
+        if ca_bundle_path is not None:
+            argv.extend(["--ca-bundle", ca_bundle_path])
         try:
             self._proc = subprocess.Popen(
                 argv,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
             )
@@ -158,6 +180,14 @@ class Client:
             raise UnbrowserError(
                 f"failed to spawn unbrowser binary {binary_path!r}: {e}"
             ) from e
+        self._stderr_tail: deque[str] = deque(maxlen=32)
+        self._stderr_lock = threading.Lock()
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr,
+            name="unbrowser-stderr-drain",
+            daemon=True,
+        )
+        self._stderr_thread.start()
         self._next_id = 0
         self._closed = False
         # Track the last successful navigate URL Python-side so make_absolute_url
@@ -171,6 +201,44 @@ class Client:
         # subprocess-lifecycle layer.
         atexit.register(self._reap)
 
+    def _drain_stderr(self) -> None:
+        pipe = self._proc.stderr
+        if pipe is None:
+            return
+        try:
+            for raw_line in pipe:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                with self._stderr_lock:
+                    self._stderr_tail.append(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                pipe.close()
+            except (OSError, ValueError):
+                pass
+
+    def _format_exit_detail(self) -> str:
+        try:
+            self._proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
+        self._stderr_thread.join(timeout=0.5)
+        with self._stderr_lock:
+            lines = list(self._stderr_tail)
+        # Prefer non-NDJSON error lines when present; otherwise include the last few lines.
+        non_json = [ln for ln in lines if not (ln.startswith("{") and ln.endswith("}"))]
+        snippet = "\n".join((non_json or lines)[-5:])
+        rc = self._proc.poll()
+        parts: list[str] = []
+        if rc is not None:
+            parts.append(f"exit status {rc}")
+        if snippet:
+            parts.append(snippet)
+        return ": ".join(parts)
+
     # ---- core RPC --------------------------------------------------------
 
     def call(self, method: str, **params) -> Any:
@@ -178,11 +246,22 @@ class Client:
         self._next_id += 1
         req = {"id": self._next_id, "method": method, "params": params}
         assert self._proc.stdin is not None and self._proc.stdout is not None
-        self._proc.stdin.write(json.dumps(req) + "\n")
-        self._proc.stdin.flush()
-        line = self._proc.stdout.readline()
+        try:
+            self._proc.stdin.write(json.dumps(req) + "\n")
+            self._proc.stdin.flush()
+            line = self._proc.stdout.readline()
+        except (BrokenPipeError, OSError) as e:
+            detail = self._format_exit_detail()
+            msg = f"binary closed pipe while calling {method}"
+            if detail:
+                msg = f"{msg} ({detail})"
+            raise UnbrowserError(msg) from e
         if not line:
-            raise UnbrowserError(f"binary closed stdout while waiting for {method}")
+            detail = self._format_exit_detail()
+            msg = f"binary closed stdout while waiting for {method}"
+            if detail:
+                msg = f"{msg} ({detail})"
+            raise UnbrowserError(msg)
         resp = json.loads(line)
         if "error" in resp:
             raise UnbrowserError(f"{method}: {resp['error']}")
@@ -409,12 +488,21 @@ class Client:
             pass
         self._reap()
 
+    def _close_pipes(self) -> None:
+        for pipe in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
+            if pipe is not None and not pipe.closed:
+                try:
+                    pipe.close()
+                except (BrokenPipeError, OSError):
+                    pass
+
     def _reap(self) -> None:
         # Idempotent: stdin EOF first (binary's reader returns None and the
         # RPC loop exits cleanly), then escalate via terminate → kill if it
-        # doesn't respond. Always wait() at the end so we don't leave a
-        # zombie. Called from both close() and atexit.
+        # doesn't respond. Always wait() and close pipes so we don't leave a
+        # zombie or trigger GC BrokenPipeError warnings.
         if self._proc.poll() is not None:
+            self._close_pipes()
             return
         try:
             if self._proc.stdin and not self._proc.stdin.closed:
@@ -423,12 +511,14 @@ class Client:
             pass
         try:
             self._proc.wait(timeout=2)
+            self._close_pipes()
             return
         except subprocess.TimeoutExpired:
             pass
         self._proc.terminate()
         try:
             self._proc.wait(timeout=2)
+            self._close_pipes()
             return
         except subprocess.TimeoutExpired:
             pass
@@ -437,6 +527,7 @@ class Client:
             self._proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             pass
+        self._close_pipes()
 
     # ---- context manager -------------------------------------------------
 
@@ -447,7 +538,12 @@ class Client:
         self.close()
 
 
-def navigate(url: str, exec_scripts: bool = False, shim_mode: str | None = None) -> dict:
+def navigate(
+    url: str,
+    exec_scripts: bool = False,
+    shim_mode: str | None = None,
+    ca_bundle: str | os.PathLike[str] | None = None,
+) -> dict:
     """Fetch one URL and return the navigate result, then close immediately.
 
     Args:
@@ -455,8 +551,10 @@ def navigate(url: str, exec_scripts: bool = False, shim_mode: str | None = None)
         exec_scripts: Run page scripts before returning. Defaults to False.
         shim_mode: Optional runtime shim mode passed to Client: "stable",
             "enhanced", or "experimental". None uses the binary default.
+        ca_bundle: Optional path to a custom CA certificate bundle (PEM or DER).
+            Overrides system roots while keeping TLS verification enabled.
     """
-    with Client(shim_mode=shim_mode) as ub:
+    with Client(shim_mode=shim_mode, ca_bundle=ca_bundle) as ub:
         return ub.navigate(url, exec_scripts=exec_scripts)
 
 

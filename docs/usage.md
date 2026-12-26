@@ -156,6 +156,28 @@ python3 scripts/shim_ab.py --url https://nextjs.org/docs
 
 Script evaluation is bounded by `UNBROWSER_SCRIPT_EVAL_BUDGET_MS` (default `5000`). The outer watchdog is `UNBROWSER_TIMEOUT_MS` (default `30000`, clamped to 1s–10min).
 
+## Corporate proxies and custom CAs
+
+By default, `unbrowser` loads your OS trust store (Linux system CA bundles, macOS Keychain, Windows root store) unioned with Mozilla `webpki` roots while keeping TLS certificate and hostname verification enabled.
+
+To override the trust store with an explicit CA bundle (PEM, `TRUSTED CERTIFICATE` PEM, or DER), pass `--ca-bundle` or set a standard CA environment variable (in precedence order: `--ca-bundle` → `UNBROWSER_CA_BUNDLE` → `SSL_CERT_FILE` [+ `SSL_CERT_DIR`] → `REQUESTS_CA_BUNDLE` → `CURL_CA_BUNDLE` → `SSL_CERT_DIR`):
+
+```bash
+SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt unbrowser navigate https://example.com --json
+unbrowser navigate https://example.com --ca-bundle /path/to/proxy-ca.pem --json
+unbrowser session start --id corp --ca-bundle /path/to/proxy-ca.pem
+unbrowser --mcp --ca-bundle /path/to/proxy-ca.pem
+```
+
+In Python:
+
+```python
+from unbrowser import Client, SmartClient
+
+with Client(ca_bundle="/path/to/proxy-ca.pem") as ub:
+    page = ub.navigate("https://example.com")
+```
+
 ## RPC methods
 
 | Method | Purpose |
