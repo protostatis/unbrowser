@@ -60,15 +60,12 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-14         # Apple Silicon runner, native build
+            os: macos-15         # Apple Silicon runner, native build (macos-14 retired Nov 2026)
             wheel_platform: macosx_11_0_arm64
           - target: x86_64-apple-darwin
-            os: macos-14         # cross-compile from arm64 — macos-13 pool
-                                 # is deprecated and queues forever; arm64
-                                 # → x86_64 cross works first try (Apple's
-                                 # clang handles it; BoringSSL fine).
-                                 # Smoke test runs the x86_64 binary via
-                                 # Rosetta on the arm64 runner.
+            os: macos-15         # cross-compile from arm64 — Apple's clang handles it;
+                                 # BoringSSL fine. Smoke test runs the x86_64 binary
+                                 # via Rosetta on the arm64 runner.
             wheel_platform: macosx_10_12_x86_64
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm  # GitHub native ARM64 runner — covers Graviton2/3/4
