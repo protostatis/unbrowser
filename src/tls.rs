@@ -21,7 +21,10 @@
 //!    - Unioned with `webpki-root-certs` so stripped containers without `/etc/ssl` still work.
 
 use anyhow::{Context, Result, anyhow};
+use base64::Engine as _;
+use std::collections::HashSet;
 use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use wreq::tls::{CertStore, Certificate};
@@ -42,6 +45,22 @@ pub enum CaSource {
 
 static DEFAULT_CERT_STORE: OnceLock<CertStore> = OnceLock::new();
 
+/// Remove empty or whitespace-only `SSL_CERT_FILE` / `SSL_CERT_DIR` variables at process
+/// startup (before spawning threads or the Tokio runtime) so `rustls-native-certs` does
+/// not mistake `SSL_CERT_FILE=""` for an explicit path and skip the OS trust store.
+pub fn sanitize_blank_ssl_env_vars() {
+    for key in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        if let Some(val) = std::env::var_os(key)
+            && val.to_string_lossy().trim().is_empty()
+        {
+            // SAFETY: called once at process startup in `main()` before spawning threads.
+            unsafe {
+                std::env::remove_var(key);
+            }
+        }
+    }
+}
+
 /// Resolve the CA source from an optional CLI `--ca-bundle` argument and process env vars.
 pub fn resolve_ca_source(cli_ca_bundle: Option<&Path>) -> Result<CaSource> {
     resolve_ca_source_with_env(cli_ca_bundle, &|k| std::env::var_os(k))
@@ -54,7 +73,7 @@ fn non_empty_env(env: &dyn Fn(&str) -> Option<OsString>, key: &str) -> Option<Os
 fn split_non_empty_dirs(raw: Option<OsString>) -> Vec<PathBuf> {
     match raw {
         Some(v) => std::env::split_paths(&v)
-            .filter(|p| !p.as_os_str().is_empty())
+            .filter(|p| !p.to_string_lossy().trim().is_empty())
             .collect(),
         None => Vec::new(),
     }
@@ -168,8 +187,12 @@ fn build_explicit_cert_store(
 ) -> Result<CertStore> {
     let mut builder = CertStore::builder();
     let mut loaded_count: usize = 0;
+    let mut seen = SeenFiles::default();
 
     if let Some(path) = file {
+        if let Ok(meta) = std::fs::metadata(path) {
+            seen.first_visit(&meta);
+        }
         let certs = load_certs_from_file(source_label, path)?;
         loaded_count += certs.len();
         for cert in certs {
@@ -178,22 +201,10 @@ fn build_explicit_cert_store(
     }
 
     for dir in dirs {
-        let res = rustls_native_certs::load_certs_from_paths(None, Some(dir));
-        if res.certs.is_empty() && !res.errors.is_empty() {
-            let errs = res
-                .errors
-                .iter()
-                .map(|e| e.to_string())
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(anyhow!(
-                "failed to load CA certificates from {source_label} directory '{}': {errs}",
-                dir.display()
-            ));
-        }
-        loaded_count += res.certs.len();
-        if !res.certs.is_empty() {
-            builder = builder.add_der_certs(res.certs.iter().map(|c| c.as_ref()));
+        let certs = load_certs_from_dir("SSL_CERT_DIR", dir, &mut seen)?;
+        loaded_count += certs.len();
+        for cert in certs {
+            builder = builder.add_der_cert(cert);
         }
     }
 
@@ -223,6 +234,79 @@ fn build_explicit_cert_store(
         .with_context(|| format!("build TLS certificate store from {source_label}"))
 }
 
+#[derive(Default)]
+struct SeenFiles {
+    #[cfg(unix)]
+    ids: HashSet<(u64, u64)>,
+}
+
+impl SeenFiles {
+    fn first_visit(&mut self, metadata: &std::fs::Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            self.ids.insert((metadata.dev(), metadata.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = metadata;
+            true
+        }
+    }
+}
+
+/// Load all valid PEM/DER certificates from a directory (skipping subdirectories and
+/// dangling symlinks, deduplicating symlink aliases via `(dev, ino)` on Unix).
+fn load_certs_from_dir(
+    source_label: &str,
+    dir: &Path,
+    seen: &mut SeenFiles,
+) -> Result<Vec<Certificate>> {
+    let entries = std::fs::read_dir(dir).with_context(|| {
+        format!(
+            "failed to read CA directory from {source_label} ('{}')",
+            dir.display()
+        )
+    })?;
+
+    let mut certs = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| {
+            format!(
+                "failed to enumerate CA directory from {source_label} ('{}')",
+                dir.display()
+            )
+        })?;
+        let path = entry.path();
+        let metadata = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Dangling symlink in hashed CA dir (e.g. openssl rehash).
+                continue;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "failed to access CA entry from {source_label} ('{}')",
+                        path.display()
+                    )
+                });
+            }
+        };
+        if !metadata.is_file() || !seen.first_visit(&metadata) {
+            continue;
+        }
+        let raw = std::fs::read(&path).with_context(|| {
+            format!(
+                "failed to read CA file from {source_label} ('{}')",
+                path.display()
+            )
+        })?;
+        certs.extend(parse_certs_from_bytes(&raw));
+    }
+    Ok(certs)
+}
+
 /// Load one or more X.509 certificates from a file (multi-cert PEM bundle or single DER).
 fn load_certs_from_file(source_label: &str, path: &Path) -> Result<Vec<Certificate>> {
     let raw = std::fs::read(path).with_context(|| {
@@ -232,50 +316,95 @@ fn load_certs_from_file(source_label: &str, path: &Path) -> Result<Vec<Certifica
         )
     })?;
 
-    // 1. Primary path: `rustls-native-certs` PEM reader tolerates comments, blank lines,
-    //    and non-cert sections common in system bundles like `/etc/ssl/certs/ca-certificates.crt`.
-    let pem_res = rustls_native_certs::load_certs_from_paths(Some(path), None);
-    if !pem_res.certs.is_empty() {
-        let mut parsed = Vec::with_capacity(pem_res.certs.len());
-        for der in &pem_res.certs {
-            if let Ok(cert) = Certificate::from_der(der.as_ref()) {
-                parsed.push(cert);
-            }
-        }
-        if !parsed.is_empty() {
-            return Ok(parsed);
-        }
-    }
-
-    // 2. Fallback: BoringSSL PEM stack (handles legacy `X509 CERTIFICATE` headers).
-    if let Ok(certs) = Certificate::stack_from_pem(&raw)
-        && !certs.is_empty()
-    {
+    let certs = parse_certs_from_bytes(&raw);
+    if !certs.is_empty() {
         return Ok(certs);
     }
 
-    // 3. Fallback: single DER-encoded certificate (.der / .cer).
-    if let Ok(cert) = Certificate::from_der(&raw) {
-        return Ok(vec![cert]);
-    }
-
-    let detail = if !pem_res.errors.is_empty() {
-        format!(
-            ": {}",
-            pem_res
-                .errors
-                .iter()
-                .map(|e| e.to_string())
-                .collect::<Vec<_>>()
-                .join("; ")
-        )
-    } else {
-        String::new()
-    };
     Err(anyhow!(
-        "no valid PEM or DER CA certificates found in {source_label} ('{}'){detail}",
+        "no valid PEM or DER CA certificates found in {source_label} ('{}')",
         path.display()
     ))
+}
+
+const SUPPORTED_PEM_LABELS: &[&str] = &["CERTIFICATE", "X509 CERTIFICATE", "TRUSTED CERTIFICATE"];
+
+/// Extract the leading ASN.1 DER `SEQUENCE` (tag `0x30`) from a byte slice.
+///
+/// OpenSSL `-----BEGIN TRUSTED CERTIFICATE-----` blocks store `DER(X509) || DER(CertAux)`.
+/// Slicing the leading `SEQUENCE` isolates the X.509 certificate while cleanly ignoring
+/// trailing OpenSSL auxiliary trust metadata.
+fn leading_asn1_sequence(der: &[u8]) -> Option<&[u8]> {
+    if der.len() < 2 || der[0] != 0x30 {
+        return None;
+    }
+    let len_byte = der[1];
+    let (header_len, body_len) = if len_byte & 0x80 == 0 {
+        (2usize, len_byte as usize)
+    } else {
+        let num_octets = (len_byte & 0x7f) as usize;
+        if num_octets == 0
+            || num_octets > std::mem::size_of::<usize>()
+            || der.len() < 2 + num_octets
+        {
+            return None;
+        }
+        let mut len = 0usize;
+        for &b in &der[2..2 + num_octets] {
+            len = len.checked_shl(8)?.checked_add(b as usize)?;
+        }
+        (2 + num_octets, len)
+    };
+    let total = header_len.checked_add(body_len)?;
+    der.get(..total)
+}
+
+/// Parse all X.509 certificates from PEM (`CERTIFICATE`, `X509 CERTIFICATE`,
+/// `TRUSTED CERTIFICATE` — including mixed bundles with comments) or a single raw DER cert.
+fn parse_certs_from_bytes(raw: &[u8]) -> Vec<Certificate> {
+    let mut certs = Vec::new();
+    let text = String::from_utf8_lossy(raw);
+    let mut active_end: Option<String> = None;
+    let mut b64_buf = String::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(ref end_marker) = active_end {
+            if trimmed == end_marker {
+                if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&b64_buf) {
+                    let der_slice = leading_asn1_sequence(&decoded).unwrap_or(&decoded);
+                    if let Ok(cert) = Certificate::from_der(der_slice) {
+                        certs.push(cert);
+                    }
+                }
+                active_end = None;
+                b64_buf.clear();
+            } else {
+                for ch in trimmed.bytes() {
+                    if !ch.is_ascii_whitespace() {
+                        b64_buf.push(ch as char);
+                    }
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("-----BEGIN ")
+            && let Some(label) = rest.strip_suffix("-----")
+            && SUPPORTED_PEM_LABELS.contains(&label)
+        {
+            active_end = Some(format!("-----END {label}-----"));
+            b64_buf.clear();
+        }
+    }
+
+    if !certs.is_empty() {
+        return certs;
+    }
+
+    // Fallback: single raw DER-encoded certificate (.der / .cer).
+    let der_slice = leading_asn1_sequence(raw).unwrap_or(raw);
+    if let Ok(cert) = Certificate::from_der(der_slice) {
+        certs.push(cert);
+    }
+    certs
 }
 
 #[cfg(test)]
@@ -369,8 +498,8 @@ mod tests {
             }
         );
 
-        // With everything unset/empty, Default is selected.
-        vars.insert("SSL_CERT_DIR", "");
+        // With everything unset/empty/whitespace, Default is selected.
+        vars.insert("SSL_CERT_DIR", "   ");
         let src = resolve_ca_source_with_env(None, &env_lookup(&vars)).unwrap();
         assert_eq!(src, CaSource::Default);
 
@@ -408,6 +537,31 @@ mod tests {
     }
 
     #[test]
+    fn invalid_ssl_cert_dir_reports_ssl_cert_dir_label() {
+        let (ca_cert, _, _) = make_test_ca_and_leaf();
+        let tmp = std::env::temp_dir().join(format!(
+            "unbrowser-ssl-dir-label-{}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, ca_cert.to_pem().unwrap()).unwrap();
+
+        let src = CaSource::Explicit {
+            source_label: "SSL_CERT_FILE",
+            file: Some(tmp.clone()),
+            dirs: vec![PathBuf::from("/nonexistent/unbrowser-missing-ssl-dir")],
+        };
+        let err = build_cert_store_from_source(&src)
+            .err()
+            .expect("missing SSL_CERT_DIR must error");
+        let _ = std::fs::remove_file(&tmp);
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("SSL_CERT_DIR"),
+            "expected SSL_CERT_DIR attribution, got: {msg}"
+        );
+    }
+
+    #[test]
     fn default_cert_store_builds_and_handles_duplicate_certs() {
         // Verifies both default store creation and BoringSSL duplicate deduplication.
         let store = build_default_cert_store().expect("default cert store");
@@ -418,6 +572,37 @@ mod tests {
             .add_der_certs(webpki_root_certs::TLS_SERVER_ROOT_CERTS)
             .build();
         assert!(dup.is_ok(), "duplicate certs should be silently ignored");
+    }
+
+    #[test]
+    fn parses_trusted_certificate_and_mixed_pem_bundles() {
+        let (ca1, _, _) = make_test_ca_and_leaf();
+        let (ca2, _, _) = make_test_ca_and_leaf();
+
+        // Synthesize an OpenSSL `TRUSTED CERTIFICATE` block: DER(X509) + trailing CertAux SEQUENCE.
+        let mut trusted_der = ca1.to_der().unwrap();
+        trusted_der.extend_from_slice(&[0x30, 0x05, 0x0c, 0x03, b'a', b'u', b'x']);
+        let trusted_b64 = base64::engine::general_purpose::STANDARD.encode(&trusted_der);
+        let trusted_pem = format!(
+            "# OpenSSL trustout comment\n-----BEGIN TRUSTED CERTIFICATE-----\n{trusted_b64}\n-----END TRUSTED CERTIFICATE-----\n"
+        );
+
+        let solo = parse_certs_from_bytes(trusted_pem.as_bytes());
+        assert_eq!(solo.len(), 1, "solo TRUSTED CERTIFICATE must parse");
+
+        // Mixed bundle: standard CERTIFICATE + TRUSTED CERTIFICATE + X509 CERTIFICATE.
+        let ca2_pem = String::from_utf8(ca2.to_pem().unwrap()).unwrap();
+        let x509_b64 = base64::engine::general_purpose::STANDARD.encode(ca2.to_der().unwrap());
+        let x509_pem = format!(
+            "-----BEGIN X509 CERTIFICATE-----\n{x509_b64}\n-----END X509 CERTIFICATE-----\n"
+        );
+        let mixed = format!("{ca2_pem}\n{trusted_pem}\n{x509_pem}");
+        let parsed_mixed = parse_certs_from_bytes(mixed.as_bytes());
+        assert_eq!(
+            parsed_mixed.len(),
+            3,
+            "all 3 PEM blocks across CERTIFICATE / TRUSTED CERTIFICATE / X509 CERTIFICATE must parse"
+        );
     }
 
     fn make_test_ca_and_leaf() -> (
@@ -521,7 +706,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let server = tokio::spawn(async move {
-            for _ in 0..4 {
+            for _ in 0..5 {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
@@ -570,16 +755,25 @@ mod tests {
             "expected certificate verification failure, got: {err_chain}"
         );
 
-        // Write temp PEM, DER, and dir fixtures.
+        // Write temp PEM, TRUSTED CERTIFICATE PEM, DER, and dir fixtures.
         let base = std::env::temp_dir().join(format!("unbrowser-tls-test-{}", std::process::id()));
         let cert_dir = base.join("certs");
         std::fs::create_dir_all(&cert_dir).unwrap();
         let pem_path = base.join("proxy-ca.pem");
+        let trusted_path = base.join("proxy-ca-trusted.pem");
         let der_path = base.join("proxy-ca.der");
         let dir_pem_path = cert_dir.join("proxy-ca.pem");
         std::fs::write(&pem_path, &ca_pem).unwrap();
         std::fs::write(&der_path, &ca_der).unwrap();
         std::fs::write(&dir_pem_path, &ca_pem).unwrap();
+
+        let mut trusted_der = ca_der.clone();
+        trusted_der.extend_from_slice(&[0x30, 0x05, 0x0c, 0x03, b'a', b'u', b'x']);
+        let trusted_pem = format!(
+            "-----BEGIN TRUSTED CERTIFICATE-----\n{}\n-----END TRUSTED CERTIFICATE-----\n",
+            base64::engine::general_purpose::STANDARD.encode(&trusted_der)
+        );
+        std::fs::write(&trusted_path, trusted_pem.as_bytes()).unwrap();
 
         // 2. Explicit PEM bundle succeeds.
         let pem_store = build_cert_store_from_source(&CaSource::Explicit {
@@ -601,7 +795,26 @@ mod tests {
         assert_eq!(resp.status().as_u16(), 200);
         assert!(resp.text().await.unwrap().contains("Proxy CA OK"));
 
-        // 3. Explicit DER file succeeds.
+        // 3. Explicit TRUSTED CERTIFICATE PEM bundle succeeds.
+        let trusted_store = build_cert_store_from_source(&CaSource::Explicit {
+            source_label: "--ca-bundle",
+            file: Some(trusted_path),
+            dirs: vec![],
+        })
+        .unwrap();
+        let trusted_client = wreq::Client::builder()
+            .cert_store(trusted_store)
+            .no_proxy()
+            .build()
+            .unwrap();
+        let resp = trusted_client
+            .get(&url)
+            .send()
+            .await
+            .expect("TRUSTED CERTIFICATE PEM CA must succeed");
+        assert_eq!(resp.status().as_u16(), 200);
+
+        // 4. Explicit DER file succeeds.
         let der_store = build_cert_store_from_source(&CaSource::Explicit {
             source_label: "--ca-bundle",
             file: Some(der_path),
@@ -620,7 +833,7 @@ mod tests {
             .expect("DER CA must succeed");
         assert_eq!(resp.status().as_u16(), 200);
 
-        // 4. Explicit SSL_CERT_DIR succeeds.
+        // 5. Explicit SSL_CERT_DIR succeeds.
         let dir_store = build_cert_store_from_source(&CaSource::Explicit {
             source_label: "SSL_CERT_DIR",
             file: None,

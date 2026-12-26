@@ -21,7 +21,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import find_binary
+from . import UnbrowserError, find_binary
 
 
 # Grouped tool families — mirrors HELP_CATALOG in unbrowser/smart.py and the
@@ -49,13 +49,13 @@ def _usage() -> None:
         f"""unbrowser — web access for LLM agents. One static binary. No Chrome.
 
 START HERE
-  unbrowser navigate <url> [--exec-scripts]    fetch a page -> low-token BlockMap
-  unbrowser search "<query>" [--count N]       web search (Brave->DDG) -> [{{title,url,snippet}}]
-  unbrowser open <url> [--goal G]              fetch + auto-discover + next-step hints
-  unbrowser --mcp                              MCP server mode for agent hosts
+  unbrowser navigate <url> [--exec-scripts] [--ca-bundle PATH]  fetch a page -> low-token BlockMap
+  unbrowser search "<query>" [--count N] [--ca-bundle PATH]     web search (Brave->DDG) -> [{{title,url,snippet}}]
+  unbrowser open <url> [--goal G] [--ca-bundle PATH]            fetch + auto-discover + next-step hints
+  unbrowser --mcp [--ca-bundle PATH]                            MCP server mode for agent hosts
 
 MULTI-STEP SESSIONS (cookies + last page persist)
-  unbrowser session start [--id <id>] [--profile <name>] [--policy=blocklist]
+  unbrowser session start [--id <id>] [--profile <name>] [--policy=blocklist] [--ca-bundle PATH]
   unbrowser exec [--pretty] <id|socket> <method> [params-json | shorthand args]
   unbrowser session stop <id|socket> | session list | session prune
 
@@ -126,7 +126,7 @@ def _pop_value(args: list[str], flag: str) -> str | None:
     prefix = f"{flag}="
     for i, arg in enumerate(args):
         if arg == flag:
-            if i + 1 >= len(args):
+            if i + 1 >= len(args) or not args[i + 1].strip():
                 print(
                     f"unbrowser: {flag} requires a value.\n"
                     "Run `unbrowser --help` to see what's available.",
@@ -150,9 +150,9 @@ def _pop_value(args: list[str], flag: str) -> str | None:
     return None
 
 
-def _cmd_search(args: list[str]) -> None:
+def _cmd_search(args: list[str], ca_bundle: str | None = None) -> None:
     count = 5
-    ca_bundle = _pop_value(args, "--ca-bundle")
+    ca_bundle = _pop_value(args, "--ca-bundle") or ca_bundle
     raw_count = _pop_value(args, "--count")
     if raw_count is not None:
         try:
@@ -166,13 +166,17 @@ def _cmd_search(args: list[str]) -> None:
         raise SystemExit(2)
     from .smart import SmartClient
 
-    with SmartClient(ca_bundle=ca_bundle) as ub:
-        hits = ub.search(query, count=count)
+    try:
+        with SmartClient(ca_bundle=ca_bundle) as ub:
+            hits = ub.search(query, count=count)
+    except (UnbrowserError, ValueError) as e:
+        print(f"unbrowser: {e}", file=sys.stderr)
+        raise SystemExit(2)
     print(json.dumps(hits, indent=2))
 
 
-def _cmd_open(args: list[str]) -> None:
-    ca_bundle = _pop_value(args, "--ca-bundle")
+def _cmd_open(args: list[str], ca_bundle: str | None = None) -> None:
+    ca_bundle = _pop_value(args, "--ca-bundle") or ca_bundle
     goal = _pop_value(args, "--goal")
     url = next((a for a in args if not a.startswith("-")), None)
     if not url:
@@ -180,8 +184,12 @@ def _cmd_open(args: list[str]) -> None:
         raise SystemExit(2)
     from .smart import SmartClient
 
-    with SmartClient(ca_bundle=ca_bundle) as ub:
-        bundle = ub.navigate_auto(url, goal=goal)
+    try:
+        with SmartClient(ca_bundle=ca_bundle) as ub:
+            bundle = ub.navigate_auto(url, goal=goal)
+    except (UnbrowserError, ValueError) as e:
+        print(f"unbrowser: {e}", file=sys.stderr)
+        raise SystemExit(2)
     print(json.dumps(bundle, indent=2))
 
 
@@ -234,6 +242,20 @@ def main() -> None:
 
     if argv[0] == "help":
         raise SystemExit(_help_topic(argv[1] if len(argv) > 1 else None))
+
+    # Allow leading `--ca-bundle <path>` before Python-wrapped subcommands (`open`, `search`, `navigate`).
+    if argv[0] == "--ca-bundle" or argv[0].startswith("--ca-bundle="):
+        rest = list(argv)
+        lead_ca = _pop_value(rest, "--ca-bundle")
+        if rest and rest[0] == "search":
+            _cmd_search(rest[1:], ca_bundle=lead_ca)
+            return
+        if rest and rest[0] == "open":
+            _cmd_open(rest[1:], ca_bundle=lead_ca)
+            return
+        if rest and rest[0] == "navigate":
+            _navigate([*rest[1:], "--ca-bundle", lead_ca] if lead_ca else rest[1:])
+            return
 
     if argv[0] == "search":
         _cmd_search(argv[1:])

@@ -19,12 +19,15 @@ sys.path.insert(0, str(ROOT / "python"))
 
 import unbrowser  # noqa: E402
 from unbrowser import Client, UnbrowserError  # noqa: E402
+from unbrowser.smart import _resolve_urlopen_ssl_context  # noqa: E402
 
 
-def _generate_test_ca_and_leaf(tmpdir: Path) -> tuple[Path, Path, Path]:
-    """Generate a self-signed root CA and a 127.0.0.1 leaf cert using openssl."""
+def _generate_test_ca_and_leaf(tmpdir: Path) -> tuple[Path, Path, Path, Path, Path]:
+    """Generate a self-signed root CA (PEM, TRUSTED PEM, DER) and a 127.0.0.1 leaf cert."""
     ca_key = tmpdir / "ca.key"
     ca_crt = tmpdir / "ca.pem"
+    ca_trusted = tmpdir / "ca-trusted.pem"
+    ca_der = tmpdir / "ca.der"
     leaf_key = tmpdir / "leaf.key"
     leaf_csr = tmpdir / "leaf.csr"
     leaf_crt = tmpdir / "leaf.pem"
@@ -55,6 +58,35 @@ def _generate_test_ca_and_leaf(tmpdir: Path) -> tuple[Path, Path, Path]:
             "basicConstraints=critical,CA:TRUE",
             "-addext",
             "keyUsage=critical,keyCertSign,cRLSign",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "x509",
+            "-in",
+            str(ca_crt),
+            "-trustout",
+            "-addtrust",
+            "serverAuth",
+            "-out",
+            str(ca_trusted),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "x509",
+            "-in",
+            str(ca_crt),
+            "-outform",
+            "DER",
+            "-out",
+            str(ca_der),
         ],
         check=True,
         capture_output=True,
@@ -98,7 +130,7 @@ def _generate_test_ca_and_leaf(tmpdir: Path) -> tuple[Path, Path, Path]:
         check=True,
         capture_output=True,
     )
-    return ca_crt, leaf_crt, leaf_key
+    return ca_crt, ca_trusted, ca_der, leaf_crt, leaf_key
 
 
 class _QuietHtmlHandler(http.server.BaseHTTPRequestHandler):
@@ -114,19 +146,58 @@ class _QuietHtmlHandler(http.server.BaseHTTPRequestHandler):
         return
 
 
+def _clean_env() -> dict[str, str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "UNBROWSER_CA_BUNDLE",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        }
+    }
+    env["NO_PROXY"] = "127.0.0.1,localhost"
+    return env
+
+
 class TestCaBundle(unittest.TestCase):
-    def test_client_rejects_missing_or_empty_ca_bundle(self) -> None:
+    def test_client_validates_ca_bundle_before_binary_lookup(self) -> None:
         with self.assertRaises(ValueError):
-            Client(ca_bundle="")
-        with self.assertRaises(UnbrowserError):
-            Client(ca_bundle="/nonexistent/unbrowser-missing-ca.pem")
+            Client(binary="/nonexistent/binary", ca_bundle="")
+        with self.assertRaises(ValueError):
+            Client(binary="/nonexistent/binary", ca_bundle="   ")
+        with self.assertRaises(UnbrowserError) as ctx:
+            Client(binary="/nonexistent/binary", ca_bundle="/nonexistent/unbrowser-missing-ca.pem")
+        self.assertIn("ca_bundle", str(ctx.exception))
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl CLI required to mint test certs")
+    def test_smart_urlopen_ssl_context_accepts_pem_and_der(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="unbrowser-der-ctx-") as td:
+            ca_crt, _, ca_der, _, _ = _generate_test_ca_and_leaf(Path(td))
+            ctx_pem = _resolve_urlopen_ssl_context(str(ca_crt))
+            self.assertIsNotNone(ctx_pem)
+            ctx_der = _resolve_urlopen_ssl_context(str(ca_der))
+            self.assertIsNotNone(ctx_der)
 
     @unittest.skipUnless(shutil.which("openssl"), "openssl CLI required to mint test certs")
     def test_ssl_cert_file_and_ca_bundle_verify_custom_ca(self) -> None:
-        binary = unbrowser.find_binary()
+        try:
+            binary = unbrowser.find_binary()
+        except UnbrowserError:
+            self.skipTest("unbrowser binary not built yet")
+
         with tempfile.TemporaryDirectory(prefix="unbrowser-ca-test-") as td:
             tmpdir = Path(td)
-            ca_crt, leaf_crt, leaf_key = _generate_test_ca_and_leaf(tmpdir)
+            ca_crt, ca_trusted, ca_der, leaf_crt, leaf_key = _generate_test_ca_and_leaf(tmpdir)
 
             server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _QuietHtmlHandler)
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -138,25 +209,7 @@ class TestCaBundle(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                clean_env = {
-                    k: v
-                    for k, v in os.environ.items()
-                    if k
-                    not in {
-                        "UNBROWSER_CA_BUNDLE",
-                        "SSL_CERT_FILE",
-                        "SSL_CERT_DIR",
-                        "REQUESTS_CA_BUNDLE",
-                        "CURL_CA_BUNDLE",
-                        "HTTP_PROXY",
-                        "HTTPS_PROXY",
-                        "http_proxy",
-                        "https_proxy",
-                        "ALL_PROXY",
-                        "all_proxy",
-                    }
-                }
-                clean_env["NO_PROXY"] = "127.0.0.1,localhost"
+                clean_env = _clean_env()
 
                 # 1. Default trust store rejects untrusted self-signed CA.
                 failed = subprocess.run(
@@ -169,21 +222,54 @@ class TestCaBundle(unittest.TestCase):
                 self.assertNotEqual(failed.returncode, 0)
                 self.assertIn("CERTIFICATE_VERIFY_FAILED", failed.stderr + failed.stdout)
 
-                # 2. SSL_CERT_FILE trusts the custom CA.
-                env_with_ssl_file = dict(clean_env, SSL_CERT_FILE=str(ca_crt))
-                ok_env = subprocess.run(
+                # 2. Blank SSL_CERT_FILE / SSL_CERT_DIR are sanitized to default mode (no ENOENT).
+                blank_env = dict(clean_env, SSL_CERT_FILE="", SSL_CERT_DIR="   ")
+                blank_res = subprocess.run(
                     [binary, "navigate", url, "--json"],
-                    env=env_with_ssl_file,
+                    env=blank_env,
                     capture_output=True,
                     text=True,
                     check=False,
                 )
-                self.assertEqual(ok_env.returncode, 0, ok_env.stderr)
-                payload = json.loads(ok_env.stdout)
-                self.assertEqual(payload["status"], 200)
-                self.assertEqual(payload["blockmap"]["title"], "Custom CA Page")
+                self.assertNotEqual(blank_res.returncode, 0)
+                self.assertIn("CERTIFICATE_VERIFY_FAILED", blank_res.stderr + blank_res.stdout)
 
-                # 3. Python Client(ca_bundle=...) trusts the custom CA without env vars.
+                # 3. SSL_CERT_FILE trusts the custom CA (PEM, TRUSTED CERTIFICATE, DER).
+                for label, path in [
+                    ("pem", ca_crt),
+                    ("trusted-pem", ca_trusted),
+                    ("der", ca_der),
+                ]:
+                    env_with_ssl_file = dict(clean_env, SSL_CERT_FILE=str(path))
+                    ok_env = subprocess.run(
+                        [binary, "navigate", url, "--json"],
+                        env=env_with_ssl_file,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(ok_env.returncode, 0, f"{label}: {ok_env.stderr}")
+                    payload = json.loads(ok_env.stdout)
+                    self.assertEqual(payload["status"], 200, label)
+                    self.assertEqual(payload["blockmap"]["title"], "Custom CA Page", label)
+
+                # 4. session start surfaces invalid SSL_CERT_FILE directly (not generic daemon exit).
+                bad_sess_env = dict(
+                    clean_env,
+                    SSL_CERT_FILE="/nonexistent/unbrowser-missing-ssl.pem",
+                    UNBROWSER_SESSION_DIR=str(tmpdir / "sessions"),
+                )
+                bad_sess = subprocess.run(
+                    [binary, "session", "start", "--id", "bad_env_ca"],
+                    env=bad_sess_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(bad_sess.returncode, 0)
+                self.assertIn("SSL_CERT_FILE", bad_sess.stderr + bad_sess.stdout)
+
+                # 5. Python Client(ca_bundle=...) trusts the custom CA without env vars.
                 old_no_proxy = os.environ.get("NO_PROXY")
                 os.environ["NO_PROXY"] = "127.0.0.1,localhost"
                 try:
@@ -191,11 +277,44 @@ class TestCaBundle(unittest.TestCase):
                         res = ub.navigate(url)
                         self.assertEqual(res["status"], 200)
                         self.assertEqual(res["blockmap"]["title"], "Custom CA Page")
+
+                    # 6. Invalid PEM surfaces the real binary stderr error in UnbrowserError.
+                    bad_pem = tmpdir / "invalid.pem"
+                    bad_pem.write_text("not a certificate\n")
+                    with self.assertRaises(UnbrowserError) as err_ctx:
+                        with Client(binary=binary, ca_bundle=bad_pem) as ub:
+                            ub.navigate(url)
+                    self.assertIn("no valid PEM or DER CA certificates", str(err_ctx.exception))
                 finally:
                     if old_no_proxy is None:
                         os.environ.pop("NO_PROXY", None)
                     else:
                         os.environ["NO_PROXY"] = old_no_proxy
+
+                # 7. Python CLI wrapper routes leading `--ca-bundle <path> open <url>`.
+                cli_env = dict(
+                    clean_env,
+                    PYTHONPATH=str(ROOT / "python"),
+                    UNBROWSER_BIN=binary,
+                )
+                cli_open = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "unbrowser._cli",
+                        "--ca-bundle",
+                        str(ca_crt),
+                        "open",
+                        url,
+                    ],
+                    env=cli_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(cli_open.returncode, 0, cli_open.stderr)
+                open_payload = json.loads(cli_open.stdout)
+                self.assertEqual(open_payload.get("status"), 200)
             finally:
                 server.shutdown()
                 server.server_close()

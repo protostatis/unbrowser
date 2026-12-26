@@ -5718,8 +5718,16 @@ fn validate_and_emit_outcome(
     Ok(())
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    tls::sanitize_blank_ssl_env_vars();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build tokio runtime")?
+        .block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().skip(1).any(|a| a == "--version" || a == "-V") {
         println!("unbrowser {}", env!("CARGO_PKG_VERSION"));
@@ -6135,9 +6143,7 @@ fn session_start_cmd(args: &[String], session_i: usize) -> Result<()> {
     let shim_mode = parse_shim_mode_arg(args)?;
     let policy_block = parse_policy_arg(args);
     let ca_bundle = parse_ca_bundle_arg(args)?;
-    if let Some(ref bundle) = ca_bundle {
-        tls::build_cert_store(Some(bundle))?;
-    }
+    tls::build_cert_store(ca_bundle.as_deref())?;
     let exe = std::env::current_exe().context("resolve current executable")?;
     let mut cmd = Command::new(exe);
     cmd.arg("--session-daemon")
