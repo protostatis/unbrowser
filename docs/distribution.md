@@ -25,7 +25,8 @@ Done:
 - Homebrew: v0.0.18 remains live; the four-architecture v0.0.19 formula update is under owner review at `https://github.com/protostatis/homebrew-tap/pull/1`.
 - ClawHub: skill v0.0.18 remains live; the versioned source-card repair needed for a safe v0.0.19 publish is under owner review at `https://github.com/protostatis/unbrowser/pull/45`.
 - Official MCP Registry: `io.github.protostatis/unbrowser` v0.0.18 remains active. The v0.0.19 manifest is prepared in source but has not been published.
-- v0.0.21 is prepared in source (version bump + new release section below); publish pending tag `v0.0.21`.
+- v0.0.22 is prepared in source (version bump + new release section below); publish pending tag `v0.0.22`.
+- v0.0.21 released; GitHub Release, PyPI, and GHCR published.
 - v0.0.20 released 2026-08-21; Homebrew tap updated to 0.0.20 via `protostatis/homebrew-tap#2` (merged); verified by installing from the formula and running `brew test`.
 
 Pending or blocked:
@@ -152,6 +153,21 @@ Hosted smoke checklist for each Glama release:
 Latest package-version-verified hosted smoke result: Glama release `v0.1.2` built on `pyunbrowser==0.0.16` (`019f3405`), status: published. On 2026-08-11, the anonymous directory surface reported repository release `0.1.4`, 32 tools, and A scores for license, quality, and maintenance, but did not expose the hosted `pyunbrowser` pin. Do not infer a hosted package upgrade from the repository release number. Previous: `v0.1.1` initialized `unbrowser` `0.0.14`, exposed 32 tools, navigated Hacker News, returned 30 `.titleline > a` links, typed into HN search, and submitted to Algolia successfully.
 
 Latest score result: Server Quality A, Server Coherence A, Tool Definition Quality A, Maintenance A, related servers present, and 32 of 32 tools scored.
+
+## v0.0.22 Release
+
+Prepared 2026-12-26. Publish pending tag `v0.0.22`. Distribution streams:
+
+- **GitHub Release**: binary tarballs for 4 platforms + SHA256 checksums at `https://github.com/protostatis/unbrowser/releases/tag/v0.0.22` (created by the release workflow on tag)
+- **PyPI**: `pip install pyunbrowser==0.0.22` — platform wheels bundling the native binary
+- **crates.io**: `cargo install unbrowser` — v0.0.22
+- **Homebrew**: `brew install protostatis/tap/unbrowser` — v0.0.22 (tap formula update follows the GitHub Release for SHA256 verification)
+- **ClawHub**: skill source card bumped to 0.0.22 in source; publish follows tag
+- **Official MCP Registry**: `server.json` manifest bumped to 0.0.22 in source; publish follows tag
+- **GHCR**: `ghcr.io/protostatis/unbrowser:v0.0.22` (+ `0.0.22`, then serialized `:latest` promotion) — built by the release workflow's `publish-ghcr` job; Dockerfile pin bumped to `pyunbrowser==0.0.22`
+- **Glama / Smithery / mcp.so**: hosted endpoint unaffected by version bump
+
+Highlights over 0.0.21: load OS native TLS trust store (`rustls-native-certs` across Linux/macOS/Windows) unioned with `webpki-root-certs` so HTTPS proxies with trusted system CAs work out of the box without disabling verification; support explicit CA bundle overrides via `--ca-bundle <path>`, `UNBROWSER_CA_BUNDLE`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and `SSL_CERT_DIR` (handling PEM, OpenSSL `TRUSTED CERTIFICATE`, mixed bundles, and DER); add `ca_bundle` to Python `Client`, `SmartClient`, `navigate()`, `smart.run()`, and CLI; surface binary startup errors clearly in Python `Client` with clean pipe teardown (#54).
 
 ## v0.0.21 Release
 
