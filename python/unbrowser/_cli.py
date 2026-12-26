@@ -122,24 +122,37 @@ def _suggest_and_exit(bad: str) -> None:
 
 
 def _pop_value(args: list[str], flag: str) -> str | None:
-    """Pop `flag <value>` from args; exit 2 cleanly when the value is missing."""
-    if flag not in args:
-        return None
-    i = args.index(flag)
-    if i + 1 >= len(args):
-        print(
-            f"unbrowser: {flag} requires a value.\n"
-            "Run `unbrowser --help` to see what's available.",
-            file=sys.stderr,
-        )
-        raise SystemExit(2)
-    val = args[i + 1]
-    del args[i : i + 2]
-    return val
+    """Pop `flag <value>` or `flag=<value>` from args; exit 2 cleanly when the value is missing."""
+    prefix = f"{flag}="
+    for i, arg in enumerate(args):
+        if arg == flag:
+            if i + 1 >= len(args):
+                print(
+                    f"unbrowser: {flag} requires a value.\n"
+                    "Run `unbrowser --help` to see what's available.",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
+            val = args[i + 1]
+            del args[i : i + 2]
+            return val
+        if arg.startswith(prefix):
+            val = arg[len(prefix) :]
+            if not val.strip():
+                print(
+                    f"unbrowser: {flag} requires a value.\n"
+                    "Run `unbrowser --help` to see what's available.",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
+            del args[i]
+            return val
+    return None
 
 
 def _cmd_search(args: list[str]) -> None:
     count = 5
+    ca_bundle = _pop_value(args, "--ca-bundle")
     raw_count = _pop_value(args, "--count")
     if raw_count is not None:
         try:
@@ -149,24 +162,25 @@ def _cmd_search(args: list[str]) -> None:
             raise SystemExit(2)
     query = " ".join(a for a in args if not a.startswith("-"))
     if not query:
-        print("usage: unbrowser search \"<query>\" [--count N]", file=sys.stderr)
+        print("usage: unbrowser search \"<query>\" [--count N] [--ca-bundle PATH]", file=sys.stderr)
         raise SystemExit(2)
     from .smart import SmartClient
 
-    with SmartClient() as ub:
+    with SmartClient(ca_bundle=ca_bundle) as ub:
         hits = ub.search(query, count=count)
     print(json.dumps(hits, indent=2))
 
 
 def _cmd_open(args: list[str]) -> None:
+    ca_bundle = _pop_value(args, "--ca-bundle")
     goal = _pop_value(args, "--goal")
     url = next((a for a in args if not a.startswith("-")), None)
     if not url:
-        print("usage: unbrowser open <url> [--goal G]", file=sys.stderr)
+        print("usage: unbrowser open <url> [--goal G] [--ca-bundle PATH]", file=sys.stderr)
         raise SystemExit(2)
     from .smart import SmartClient
 
-    with SmartClient() as ub:
+    with SmartClient(ca_bundle=ca_bundle) as ub:
         bundle = ub.navigate_auto(url, goal=goal)
     print(json.dumps(bundle, indent=2))
 

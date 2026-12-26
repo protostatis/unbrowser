@@ -44,6 +44,17 @@ class UnbrowserError(Exception):
     """Raised when the binary returns a JSON-RPC error or can't be spawned."""
 
 
+def _validate_ca_bundle(ca_bundle: str | os.PathLike[str] | None) -> str | None:
+    if ca_bundle is None:
+        return None
+    path = os.fspath(ca_bundle)
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("ca_bundle must be a non-empty file path")
+    if not os.path.isfile(path):
+        raise UnbrowserError(f"ca_bundle does not exist or is not a file: {path!r}")
+    return path
+
+
 def _validate_shim_mode(shim_mode: str | None) -> str | None:
     if shim_mode is None:
         return None
@@ -139,12 +150,21 @@ class Client:
     persists across calls until close().
     """
 
-    def __init__(self, binary: str | None = None, shim_mode: str | None = None):
+    def __init__(
+        self,
+        binary: str | None = None,
+        shim_mode: str | None = None,
+        ca_bundle: str | os.PathLike[str] | None = None,
+    ):
         binary_path = binary or find_binary()
         shim_mode = _validate_shim_mode(shim_mode)
+        ca_bundle_path = _validate_ca_bundle(ca_bundle)
+        self._ca_bundle = ca_bundle_path
         argv = [binary_path]
         if shim_mode is not None:
             argv.extend(["--shims", shim_mode])
+        if ca_bundle_path is not None:
+            argv.extend(["--ca-bundle", ca_bundle_path])
         try:
             self._proc = subprocess.Popen(
                 argv,
@@ -447,7 +467,12 @@ class Client:
         self.close()
 
 
-def navigate(url: str, exec_scripts: bool = False, shim_mode: str | None = None) -> dict:
+def navigate(
+    url: str,
+    exec_scripts: bool = False,
+    shim_mode: str | None = None,
+    ca_bundle: str | os.PathLike[str] | None = None,
+) -> dict:
     """Fetch one URL and return the navigate result, then close immediately.
 
     Args:
@@ -455,8 +480,10 @@ def navigate(url: str, exec_scripts: bool = False, shim_mode: str | None = None)
         exec_scripts: Run page scripts before returning. Defaults to False.
         shim_mode: Optional runtime shim mode passed to Client: "stable",
             "enhanced", or "experimental". None uses the binary default.
+        ca_bundle: Optional path to a custom CA certificate bundle (PEM or DER).
+            Overrides system roots while keeping TLS verification enabled.
     """
-    with Client(shim_mode=shim_mode) as ub:
+    with Client(shim_mode=shim_mode, ca_bundle=ca_bundle) as ub:
         return ub.navigate(url, exec_scripts=exec_scripts)
 
 
