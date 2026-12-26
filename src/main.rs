@@ -5351,12 +5351,10 @@ fn derive_tool_likelihoods(
     let table_ratio = tables
         .get("ratio")
         .and_then(|v| v.as_f64())
-        .unwrap_or_else(|| {
-            if table_total > 0 {
-                table_filled as f64 / table_total as f64
-            } else {
-                0.0
-            }
+        .unwrap_or(if table_total > 0 {
+            table_filled as f64 / table_total as f64
+        } else {
+            0.0
         });
     let td = density.get("td").unwrap_or(&Value::Null);
     let td_total = td.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
